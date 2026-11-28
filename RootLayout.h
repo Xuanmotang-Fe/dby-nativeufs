@@ -11,7 +11,9 @@ struct RootWindow {
 
 struct RootLayout {
   uint64_t userdataFirst, userdataLast;   // 4096-byte LBAs on LUN 0
-  uint32_t lbaBytes;                      // Logical block size reported by the device
+  uint32_t lbaBytes;                      // this driver's fixed media unit (kMediaBlockBytes, 4096), NOT what READ
+                                          // CAPACITY answers: hostReadCapacity reads that, and NativeUfs::startWholeUserdataRoot
+                                          // compares it against kMediaBlockBytes before this layout is parsed
   uint8_t typeGuid[16];                   // GPT partition type GUID, on-disk byte order
   uint8_t uniqueGuid[16];                 // GPT partition unique GUID, on-disk byte order
   uint64_t imageBytes;                    // size of the flashed root image from the manifest (0 when none)
@@ -87,26 +89,13 @@ static bool rootEntryUsed (const uint8_t *entry)
   return used != 0;
 }
 
-struct RootPartition {
-  const char *name;
-  const uint8_t *uniqueGuid;
-  uint64_t first;
-  uint64_t last;
-};
-
-static constexpr RootPartition kDefaultRootPartition = {"userdata", nullptr, 0, 0};
-
-// Locate the requested GPT entry on LUN 0 before reading its first block.
-static bool findRootLayout (RootLayout *layout, const char **why,
-                            const RootPartition &partition = kDefaultRootPartition)
+// Find the partition this board keeps its root volume in (UniXNU) in LUN 0's primary GPT (4096-byte
+// sectors), then read the
+// manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
+static bool findRootLayout (RootLayout *layout, const char **why)
 {
   gRootDiagnostic.stage = "GPT header";
   bzero (layout, sizeof (*layout));
-  const size_t nameBytes = strlen (partition.name) + 1;
-  if (nameBytes > 36) {
-    *why = "root partition name too long";
-    return false;
-  }
   if (hostRead4k (0, 1, 1, gScratch) != kIOReturnSuccess) {
     *why = "GPT header read";
     return false;
@@ -150,6 +139,7 @@ static bool findRootLayout (RootLayout *layout, const char **why,
     *why = "GPT entries CRC";
     return false;
   }
+  static const char wanted[] = "UniXNU";
   bool found = false;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
@@ -167,8 +157,8 @@ static bool findRootLayout (RootLayout *layout, const char **why,
       }
     }
     bool match = true;
-    for (size_t c = 0; c < nameBytes; c++) {
-      if (entry[56 + 2 * c] != static_cast<uint8_t> (partition.name[c]) || entry[57 + 2 * c] != 0) {
+    for (unsigned c = 0; c < sizeof (wanted); c++) {
+      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
         match = false;
         break;
       }
@@ -180,21 +170,29 @@ static bool findRootLayout (RootLayout *layout, const char **why,
       }
       layout->userdataFirst = le64 (entry + 32);
       layout->userdataLast = le64 (entry + 40);
-      layout->lbaBytes = 4096;
+      layout->lbaBytes = 4096;   // the unit the GPT offsets above are parsed in, not a device report
       memcpy (layout->typeGuid, entry, 16);
       memcpy (layout->uniqueGuid, entry + 16, 16);
       found = true;
     }
   }
   if (!found || layout->userdataLast < layout->userdataFirst) {
-    *why = "root partition missing";
+    *why = "no root partition";
     return false;
   }
-  if (partition.uniqueGuid &&
-      (memcmp (layout->uniqueGuid, partition.uniqueGuid, sizeof (layout->uniqueGuid)) != 0 ||
-       layout->userdataFirst != partition.first || layout->userdataLast != partition.last)) {
-    *why = "root partition identity or LBA range";
-    return false;
+  // The delivery moved the root volume out of the factory userdata entry into its own 50 GiB
+  // partition. Refuse any other identity: the Data store and the log windows are placed at the
+  // END of this range, so a wrong match would write into another partition (on this unit the
+  // factory range would end inside the Ubuntu partition).
+  {
+    static const uint8_t kDbyRootGuid[16] = {
+      0x86, 0xb6, 0x1f, 0xd0, 0x4c, 0xc5, 0x4f, 0x4b, 0xbd, 0x34, 0x71, 0x6d, 0xa9, 0x20, 0x4c, 0x38,
+    };
+    if (memcmp (layout->uniqueGuid, kDbyRootGuid, 16) != 0 ||
+        layout->userdataFirst != 4478464ULL || layout->userdataLast != 17585663ULL) {
+      *why = "root partition identity or LBA range";
+      return false;
+    }
   }
   gRootDiagnostic.first = layout->userdataFirst;
   gRootDiagnostic.last = layout->userdataLast;

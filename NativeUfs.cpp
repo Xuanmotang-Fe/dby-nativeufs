@@ -22,6 +22,11 @@ extern const uint8_t verified_root_key[];
 #include <libkern/c++/OSIterator.h>
 #include <IOKit/IOBSD.h>
 #include <kern/thread.h>
+/* The transport window and the block offsets are one declaration shared with the host harnesses
+ * (drivers/ShengUfs/RootTransportLayout.h). Included at file scope so the diagnostic path below can use
+ * the same names instead of restating the numbers; its guard makes the in-namespace include further down
+ * a no-op. */
+#include "RootTransportLayout.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -63,7 +68,10 @@ struct UfsStreamConfig {
 
 // The sheng board routes the UFS host through SMMU stream 0x60. Keep that
 // default, and let a board with the generic qcom,ufshc binding select one or
-// two streams. SM8250 UFS uses both 0x0e0 and 0x4e0.
+// two streams. SM8250 UFS uses both 0x0e0 and 0x4e0: the SoC DT's ufshc node lists them as its further iommus
+// entries, the same property whose first entry (0x60) is quoted at line 389 of this file. That DT is not carried
+// in this tree, so these two ids are board/SoC inputs recorded here without a line number - the storage limits
+// say so, and a second SM8250 board should take them from its own DT rather than from this default.
 static UfsStreamConfig ufsStreams (void)
 {
   UfsStreamConfig config = { 0x60, 0 };
@@ -90,6 +98,16 @@ extern "C" {
 extern "C" void boot_progress_poll (void) __attribute__((weak_import));
 #endif
 volatile uint32_t native_ufs_probe_calls = 0;
+
+// The display's stage-1 window (DpuWindow.h). These three must be defined at FILE SCOPE, outside every
+// namespace: the display driver imports them by name, and an anonymous-namespace definition would give
+// them internal linkage and never reach the symbol table.
+// native_ufs_dpu_state bit 31 marks "translation installed" and its low byte is the context bank.
+// Refusals are 0xdead0001 (preconditions), 0xdead0005 (a fault during setup) and 0xdead0006 (the boot
+// IOVA out of range); none of them must ever be mistaken for the installed shape.
+volatile uint32_t native_ufs_dpu_smmu[24] = {};
+volatile uint32_t native_ufs_dpu_state = 0;
+volatile uint32_t native_ufs_dpu_check[8] = {};
 volatile uint32_t native_ufs_matched = 0;
 volatile uint32_t native_ufs_probe_requested = 0;
 volatile uint32_t native_ufs_mapped = 0;
@@ -171,6 +189,23 @@ static void write32 (uintptr_t base, unsigned offset, uint32_t value)
 {
   *reinterpret_cast<volatile uint32_t *> (base + offset) = value;
 }
+
+// The display's stage-1 window. DpuWindow.h needs read32/write32, so it is included after them rather
+// than at the top. The header defines dpuWindowSetup/dpuEnable/native_ufs_dpu_map but NOT
+// dpuWindowBuild - the forwarder below is what the exported entry point calls.
+// At FILE SCOPE, not inside a namespace: extern "C" fixes the language linkage of a name but not its
+// scope, so an anonymous-namespace include would give the header's declarations - and its
+// native_ufs_dpu_map definition - internal linkage, the LinkStubs.c weak stub would win, and the
+// display driver would keep reading a window that maps nothing.
+#include "DpuWindow.h"
+static int dpuWindowBuild (uintptr_t smmu) { return dpuWindowBuildImpl (smmu); }
+
+// Defined after mapPhys below: the caller hands over the PHYSICAL apps_smmu base, and XNU's arm64
+// kernel does not identity-map device MMIO, so passing it straight to dpuWindowSetup (which read32s
+// it) would take a synchronous abort on the first register. The map is kept in a static so the
+// window stays mapped for the life of the boot - the DPU walks those tables.
+extern "C" int native_ufs_dpu_window_build (uintptr_t smmuPhys);
+
 
 static bool contains (const char *data, size_t length, const char *needle)
 {
@@ -259,6 +294,20 @@ static uintptr_t mapPhys (uint64_t phys, uint64_t length, OSSharedPtr<IOMemoryMa
   return keep ? static_cast<uintptr_t> (keep->getVirtualAddress ()) : 0;
 }
 
+// The board's entry point for the display window, called by the display late probe before it starts
+// the display. Takes the PHYSICAL apps_smmu base and maps it the same way every other SMMU use in this
+// file does (mapPhys, above); the mapping is held for the boot because the DPU walks the tables it
+// builds.
+extern "C" int native_ufs_dpu_window_build (uintptr_t smmuPhys)
+{
+  static OSSharedPtr<IOMemoryMap> dpuSmmuMap;
+  if (!smmuPhys) return 0;
+  uintptr_t smmu = mapPhys (smmuPhys, 0xd0000, dpuSmmuMap);
+  if (!smmu) return 0;
+  return dpuWindowBuild (smmu);
+}
+
+
 static void requireDualStreamReuse (unsigned probe, unsigned rootMode, const char *where)
 {
   UfsStreamConfig streams = ufsStreams ();
@@ -299,8 +348,14 @@ void NativeUfs::inspect (void)
   uint32_t aux = read32 (gcc, GCC_UFS_PHY_PHY_AUX_ENABLE - 0x77000);
   uint32_t memGdsc = read32 (memPhy, 0);
   // GDSCR bit31 PWR_ON; CBCR bit31 CLK_OFF.
+  // The map behind these offsets is SM8550's (GccUfs.h), and this board is SM8250: the two values
+  // below are read from whatever unrelated register happens to live at that offset on kona, so the
+  // gate they form is a heuristic here, not a measurement. It is kept because skipping the
+  // host-controller reads on a powered-down controller is the safer failure, and the dump records
+  // what was read so a kona session can correct the offsets with a source.
   bool powered = (gdsc & 0x80000000U) != 0;
-  // Hardware 2026-10-17: AXI running, AHB enabled but CLK_OFF (bit31). With bit1 (HW gating)
+  // The 2026-10-17 readback recorded in porting.toml's storage area: the AXI was running and the AHB was
+  // enabled but CLK_OFF (bit31), with bit1 (HW gating) set.
   // set the branch wakes on access, so enable bits, not CLK_OFF, gate the read-only probe.
   bool busClocks = !(axi & 0x80000000U) && (ahb & 0x1U) && (axi & 0x1U);
   uint32_t cap = 0, ver = 0, hcs = 0, hce = 0, utrlba = 0, is = 0;
@@ -489,8 +544,8 @@ void NativeUfs::adoptAndRead (unsigned level)
   zero32 (virt, 16384);
   cacheClean (virt, 16384);
   // Layout: [0,4096) request list (slot 0 used), [4096,5120) command + response UPIU +
-  // PRDT, [8192,16384) data.
-  const uint32_t ucdOffset = 4096, rspOffset = 512, prdtOffset = 1024, dataOffset = 8192;
+  // PRDT, [8192,16384) data - the same offsets RootTransportLayout.h declares, used by name so this
+  // diagnostic path cannot drift from the transport it is describing.
   uint32_t hcsBefore = read32 (hc, 0x30);
   uint32_t doorbellBefore = read32 (hc, 0x58);
   if (doorbellBefore != 0 || read32 (hc, 0x78) != 0) {
@@ -522,10 +577,10 @@ void NativeUfs::adoptAndRead (unsigned level)
 
   auto command = [&] (uint8_t lun, const uint8_t *cdb, unsigned cdbLength, bool toHost, uint32_t length) -> UfsResult {
     uint8_t *utrd = virt;
-    uint8_t *ucd = virt + ucdOffset;
+    uint8_t *ucd = virt + kUcdOffset;
     zero32 (utrd, 32);
     zero32 (ucd, 1024 + 16);
-    zero32 (virt + dataOffset, 8192);
+    zero32 (virt + kDataOffset, 8192);
     ucd[0] = 0x01;                  // COMMAND UPIU
     ucd[1] = toHost ? 0x40 : 0x00;  // flags: read
     ucd[2] = lun;
@@ -534,18 +589,18 @@ void NativeUfs::adoptAndRead (unsigned level)
     for (unsigned index = 0; index < cdbLength; index++) {
       ucd[16 + index] = cdb[index];
     }
-    uint64_t ucdPhys = phys + ucdOffset;
+    uint64_t ucdPhys = phys + kUcdOffset;
     uint32_t direction = length ? (toHost ? 2U : 1U) : 0U;
     *reinterpret_cast<uint32_t *> (utrd + 0) = 0x10000000U | (direction << 25);
     *reinterpret_cast<uint32_t *> (utrd + 8) = 0x0fU;     // OCS: not completed
     *reinterpret_cast<uint32_t *> (utrd + 16) = static_cast<uint32_t> (ucdPhys);
     *reinterpret_cast<uint32_t *> (utrd + 20) = static_cast<uint32_t> (ucdPhys >> 32);
-    *reinterpret_cast<uint32_t *> (utrd + 24) = (512U >> 2) | ((rspOffset >> 2) << 16);   // response length | offset (dwords)
+    *reinterpret_cast<uint32_t *> (utrd + 24) = (512U >> 2) | ((kRspOffset >> 2) << 16);   // response length | offset (dwords)
     uint32_t prdEntries = length ? 1U : 0U;
-    *reinterpret_cast<uint32_t *> (utrd + 28) = prdEntries | ((prdtOffset >> 2) << 16);
+    *reinterpret_cast<uint32_t *> (utrd + 28) = prdEntries | ((kPrdtOffset >> 2) << 16);
     if (length) {
-      uint64_t dataPhys = phys + dataOffset;
-      uint8_t *prd = ucd + prdtOffset;
+      uint64_t dataPhys = phys + kDataOffset;
+      uint8_t *prd = ucd + kPrdtOffset;
       *reinterpret_cast<uint32_t *> (prd + 0) = static_cast<uint32_t> (dataPhys);
       *reinterpret_cast<uint32_t *> (prd + 4) = static_cast<uint32_t> (dataPhys >> 32);
       *reinterpret_cast<uint32_t *> (prd + 12) = length - 1;
@@ -567,7 +622,7 @@ void NativeUfs::adoptAndRead (unsigned level)
       return result;
     }
     result.ocs = *reinterpret_cast<volatile uint32_t *> (utrd + 8) & 0xff;
-    const uint8_t *rsp = ucd + rspOffset;
+    const uint8_t *rsp = ucd + kRspOffset;
     result.response = rsp[6];
     result.scsi = rsp[7];
     // Response UPIU: 12-byte header, residual count, 16 reserved bytes, then the data segment
@@ -583,7 +638,7 @@ void NativeUfs::adoptAndRead (unsigned level)
   // the 32-bit value field (attributes) or flag byte via *value; ocs 0xf means no completion.
   auto query = [&] (unsigned kind, uint8_t opcode, uint8_t idn, uint32_t *value, uint32_t *respByte) -> uint32_t {
     uint8_t *utrd = virt;
-    uint8_t *ucd = virt + ucdOffset;
+    uint8_t *ucd = virt + kUcdOffset;
     zero32 (utrd, 32);
     zero32 (ucd, 1024 + 16);
     if (kind == 0) {
@@ -595,13 +650,13 @@ void NativeUfs::adoptAndRead (unsigned level)
       ucd[13] = idn;
     }
     ucd[3] = 1;                     // task tag
-    uint64_t ucdPhys = phys + ucdOffset;
+    uint64_t ucdPhys = phys + kUcdOffset;
     *reinterpret_cast<uint32_t *> (utrd + 0) = 0x10000000U;
     *reinterpret_cast<uint32_t *> (utrd + 8) = 0x0fU;
     *reinterpret_cast<uint32_t *> (utrd + 16) = static_cast<uint32_t> (ucdPhys);
     *reinterpret_cast<uint32_t *> (utrd + 20) = static_cast<uint32_t> (ucdPhys >> 32);
-    *reinterpret_cast<uint32_t *> (utrd + 24) = (512U >> 2) | ((rspOffset >> 2) << 16);
-    *reinterpret_cast<uint32_t *> (utrd + 28) = (prdtOffset >> 2) << 16;
+    *reinterpret_cast<uint32_t *> (utrd + 24) = (512U >> 2) | ((kRspOffset >> 2) << 16);
+    *reinterpret_cast<uint32_t *> (utrd + 28) = (kPrdtOffset >> 2) << 16;
     cacheClean (virt, 16384);
     write32 (hc, 0x20, 0xffffffffU);
     write32 (hc, 0x58, 1);
@@ -617,7 +672,7 @@ void NativeUfs::adoptAndRead (unsigned level)
     if (!done) {
       return 0xf;
     }
-    const uint8_t *rsp = ucd + rspOffset;
+    const uint8_t *rsp = ucd + kRspOffset;
     *respByte = (uint32_t (rsp[0]) << 8) | rsp[6];     // response type << 8 | query/NOP response
     *value = getBe32 (rsp + 20);
     return *reinterpret_cast<volatile uint32_t *> (utrd + 8) & 0xff;
@@ -642,7 +697,7 @@ void NativeUfs::adoptAndRead (unsigned level)
   if (level == 4) {
     uint8_t tur0[6] = { 0, 0, 0, 0, 0, 0 };
     UfsResult t = command (0, tur0, 6, false, 0);
-    const uint8_t *rsp0 = virt + ucdOffset + rspOffset;
+    const uint8_t *rsp0 = virt + kUcdOffset + kRspOffset;
     panic ("NATIVE_UFS adopt: TEST UNIT READY lun0\n"
            "ocs=%x resp=%02x scsi=%02x\n"
            "phys=%llx hcs=%08x->%08x smmu idx/bank=%08x cbar=%08x\n"
@@ -662,7 +717,7 @@ void NativeUfs::adoptAndRead (unsigned level)
       r = command (static_cast<uint8_t> (lun), tur, 6, false, 0);
       if (lun == 0 && attempt == 0 && r.ocs == 0xf) {
         // Never completed: stop here and report instead of waiting out every command.
-        const uint8_t *rsp = virt + ucdOffset + rspOffset;
+        const uint8_t *rsp = virt + kUcdOffset + kRspOffset;
         panic ("NATIVE_UFS adopt: first command did not complete\n"
                "phys=%llx hcs=%08x->%08x\n"
                "is=%08x db=%08x rsr=%08x ba=%08x\n"
@@ -680,8 +735,8 @@ void NativeUfs::adoptAndRead (unsigned level)
     status[lun] = (r.ocs << 16) | (r.response << 8) | r.scsi;
     senseOf[lun] = r.sense;
     if (r.ocs == 0 && r.scsi == 0) {
-      last[lun] = getBe32 (virt + dataOffset);
-      blockSize[lun] = getBe32 (virt + dataOffset + 4);
+      last[lun] = getBe32 (virt + kDataOffset);
+      blockSize[lun] = getBe32 (virt + kDataOffset + 4);
     }
   }
   if (level == 9) {
@@ -695,7 +750,7 @@ void NativeUfs::adoptAndRead (unsigned level)
     if (h.ocs != 0 || h.scsi != 0) {
       panic ("NATIVE_UFS gpt: header read failed ocs=%x resp=%x scsi=%x", h.ocs, h.response, h.scsi);
     }
-    const uint8_t *hdr = virt + dataOffset;
+    const uint8_t *hdr = virt + kDataOffset;
     auto le32 = [] (const uint8_t *at) -> uint32_t {
       return uint32_t (at[0]) | (uint32_t (at[1]) << 8) | (uint32_t (at[2]) << 16) | (uint32_t (at[3]) << 24);
     };
@@ -717,7 +772,7 @@ void NativeUfs::adoptAndRead (unsigned level)
     if (e.ocs != 0 || e.scsi != 0) {
       panic ("NATIVE_UFS gpt: entries read failed ocs=%x scsi=%x", e.ocs, e.scsi);
     }
-    const uint8_t *ents = virt + dataOffset;
+    const uint8_t *ents = virt + kDataOffset;
     static char text[3400];
     int used = snprintf (text, sizeof (text),
                          "NATIVE_UFS gpt LUN0 hdr crc=%08x ents crc=%08x cnt=%u\n"
@@ -754,7 +809,7 @@ void NativeUfs::adoptAndRead (unsigned level)
   UfsResult inq = command (0, inquiry, 6, true, 36);
   uint32_t inqWord[4] = { 0, 0, 0, 0 };
   for (unsigned index = 0; index < 4; index++) {
-    inqWord[index] = getBe32 (virt + dataOffset + 8 + index * 4);
+    inqWord[index] = getBe32 (virt + kDataOffset + 8 + index * 4);
   }
   // LBA 1 of LUN 0 holds the GPT header when the block size is 4096 (or 512).
   uint32_t gptStatus = 0xee, sig0 = 0, sig1 = 0;
@@ -763,8 +818,8 @@ void NativeUfs::adoptAndRead (unsigned level)
     UfsResult g = command (0, read10, 10, true, blockSize[0]);
     gptStatus = (g.ocs << 16) | (g.response << 8) | g.scsi;
     if (g.ocs == 0 && g.scsi == 0) {
-      sig0 = *reinterpret_cast<uint32_t *> (virt + dataOffset);
-      sig1 = *reinterpret_cast<uint32_t *> (virt + dataOffset + 4);
+      sig0 = *reinterpret_cast<uint32_t *> (virt + kDataOffset);
+      sig1 = *reinterpret_cast<uint32_t *> (virt + kDataOffset + 4);
     }
   }
   hcsAfter = read32 (hc, 0x30);
@@ -787,10 +842,10 @@ void NativeUfs::adoptAndRead (unsigned level)
          status[4], last[4], blockSize[4], senseOf[4], status[5], last[5], blockSize[5], senseOf[5],
          (inq.ocs << 16) | (inq.response << 8) | inq.scsi, inqWord[0], inqWord[1], inqWord[2], inqWord[3],
          inq.sense, inq.senseLen, inq.seg,
-         getBe32 (virt + ucdOffset + rspOffset), getBe32 (virt + ucdOffset + rspOffset + 4),
-         getBe32 (virt + ucdOffset + rspOffset + 8), getBe32 (virt + ucdOffset + rspOffset + 12),
-         getBe32 (virt + ucdOffset + rspOffset + 32), getBe32 (virt + ucdOffset + rspOffset + 36),
-         getBe32 (virt + ucdOffset + rspOffset + 40), getBe32 (virt + ucdOffset + rspOffset + 44),
+         getBe32 (virt + kUcdOffset + kRspOffset), getBe32 (virt + kUcdOffset + kRspOffset + 4),
+         getBe32 (virt + kUcdOffset + kRspOffset + 8), getBe32 (virt + kUcdOffset + kRspOffset + 12),
+         getBe32 (virt + kUcdOffset + kRspOffset + 32), getBe32 (virt + kUcdOffset + kRspOffset + 36),
+         getBe32 (virt + kUcdOffset + kRspOffset + 40), getBe32 (virt + kUcdOffset + kRspOffset + 44),
          gptStatus, sig0, sig1);
 }
 
@@ -1003,7 +1058,6 @@ void NativeUfs::inspectContextBanks (void)
 // the single START STOP UNIT that wakes the device from the power-down the firmware left.
 // ======================================================================================
 namespace {
-#include "RootTransportLayout.h"
 
 struct UfsHost {
   OSSharedPtr<IOMemoryMap> hcMap, smmuMap;
@@ -1192,7 +1246,6 @@ static uint32_t be32w (const uint8_t *at)
 }
 
 #include "RootLayout.h"
-#include "DbyRootPartition.h"
 #if !defined(NATIVE_UFS_PROBE_ONLY) || !NATIVE_UFS_PROBE_ONLY
 #include "RootWindowRead.h"
 #include "RootPublication.h"
@@ -1204,7 +1257,12 @@ static uint32_t be32w (const uint8_t *at)
 // The only part of this driver that ever writes. The consumer (NativeRamBlock's overlay) asks for a window of the given
 // size at the END of the userdata partition. Mode 1 (boot argument sheng-data-persist=1) only reads: it proves the window and
 // lets the consumer inspect its header. Mode 2 additionally opens the write window. A window is refused unless it lies inside
-// the partition, clear of the flashed root image plus a 4 MiB guard, and is at most a quarter of the partition.
+// the partition and clear of the flashed root image plus a 4 MiB guard.
+// There is no quarter-of-the-partition rule here, although this comment used to claim one: the check below is
+// `!blocks || reserve >= partition || blocks > partition - reserve` and then `partition - blocks - reserve <
+// imageBlocks + 1024`, so a consumer may take everything below the reserve except the image and its guard. Adding
+// the quarter limit would change what the device-verified overlay is allowed to ask for, so the bound is stated as
+// the code enforces it instead.
 namespace {
 struct StoreGeometry {
   bool valid;
@@ -1292,6 +1350,89 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
   return 1;
 }
 
+// ---- Read-only access by absolute LBA and by GPT partition name -------------------------------------
+// The two native_ufs_part_* functions below are UniXNU/ShengUfs@main (1386-1437), verbatim: they are what the
+// official ADSP bring-up weak-imports (package/AdspFirmware.c:25-26) to read its own firmware partition through
+// the UFS driver, which is how the official SM8550 board gets its firmware (core/docs/devices/asteroids.md,
+// Audio/findings). hostRead4k already takes the LUN and writes it into the UPIU (RootCommands.h:271, ucd[2] at
+// :173), so nothing here needed changing to fit SM8250. native_ufs_abs_read is the LUN0-only form the accepted
+// touch path calls; it is carried here instead of as an unrecorded edit inside the fetched feed checkout.
+
+// Absolute read of any LUN0 LBA, with no store window: the touch driver uses it to read the
+// production-information partitions (GPT, oeminfo) while identifying the panel, long before any of
+// them is opened for writing. Read-only, and gated on the UFS host being ready.
+extern "C" int native_ufs_abs_read (uint64_t lba, uint32_t blocks, void *dst)
+{
+  if (!gHost.ready || !dst || !blocks || !lba) return 0;
+  while (blocks) {
+    uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
+    if (hostRead4k (0, lba, chunk, dst) != kIOReturnSuccess) return 0;
+    dst = static_cast<uint8_t *> (dst) + chunk * 4096ULL;
+    lba += chunk;
+    blocks -= chunk;
+  }
+  return 1;
+}
+
+
+extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)
+{
+  if (!gHost.ready || !name || !lun || !first || !blocks) return 0;
+  uint8_t *buffer = static_cast<uint8_t *> (IOMalloc (4096));
+  if (!buffer) return 0;
+  int found = 0;
+  const size_t length = strlen (name);
+  for (uint32_t l = 0; l < 6 && !found; ++l) {
+    if (hostRead4k (static_cast<uint8_t> (l), 1, 1, buffer) != kIOReturnSuccess || memcmp (buffer, "EFI PART", 8)) continue;
+    uint64_t entriesLba;
+    uint32_t count, size;
+    memcpy (&entriesLba, buffer + 72, 8);
+    memcpy (&count, buffer + 80, 4);
+    memcpy (&size, buffer + 84, 4);
+    if (size < 128 || size > 4096 || count > 512) continue;
+    /* The one-block buffer is only re-read when the next entry starts inside it, which is a valid
+     * test only when the entry size divides the block: with a size that does not (129, say), an entry
+     * can begin at any residue and the memcpy/name scan below would read past the 4096-byte
+     * allocation. The spec's entry size is a power of two; anything else is refused here. */
+    if (4096u % size) continue;
+    for (uint32_t i = 0; i < count && !found; ++i) {
+      const uint64_t at = static_cast<uint64_t> (i) * size;
+      if (i == 0 || at % 4096 < size) {
+        if (hostRead4k (static_cast<uint8_t> (l), entriesLba + at / 4096, 1, buffer) != kIOReturnSuccess) break;
+      }
+      const uint8_t *entry = buffer + at % 4096;
+      uint64_t firstLba, lastLba;
+      memcpy (&firstLba, entry + 32, 8);
+      memcpy (&lastLba, entry + 40, 8);
+      if (!firstLba || lastLba < firstLba) continue;
+      size_t n = 0;
+      while (n < length && n < 36 && entry[56 + 2 * n] == static_cast<uint8_t> (name[n]) && entry[57 + 2 * n] == 0) ++n;
+      if (n == length && (n == 36 || (entry[56 + 2 * n] == 0 && entry[57 + 2 * n] == 0))) {
+        *lun = l;
+        *first = firstLba;
+        *blocks = lastLba - firstLba + 1;
+        found = 1;
+      }
+    }
+  }
+  IOFree (buffer, 4096);
+  return found;
+}
+
+// Reads `blocks` 4096-byte blocks from lba of the LUN (absolute, as native_ufs_part_find returned them).
+extern "C" int native_ufs_part_read (uint32_t lun, uint64_t lba, uint32_t blocks, void *dst)
+{
+  if (!gHost.ready || !dst || !blocks || lun > 5) return 0;
+  while (blocks) {
+    uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
+    if (hostRead4k (static_cast<uint8_t> (lun), lba, chunk, dst) != kIOReturnSuccess) return 0;
+    dst = static_cast<uint8_t *> (dst) + chunk * 4096ULL;
+    lba += chunk;
+    blocks -= chunk;
+  }
+  return 1;
+}
+
 extern "C" int native_ufs_store_write (uint64_t rel, uint32_t blocks, const void *src)
 {
   if (storeMode () != 2 || !gStoreRegionBlocks || !src || !blocks || rel >= gStoreRegionBlocks ||
@@ -1337,8 +1478,10 @@ extern "C" int native_ufs_log_open (uint64_t *firstLba, uint64_t *blocks, const 
   else {
     uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
     uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
-    if (reserveBlocks () < kLogReserveBlocks + kExportBlocks) reason = "reserve too small for the log";
-    else if (partition - reserveBlocks () < imageBlocks + 1024) reason = "overlaps the root image";
+    const uint64_t reserve = reserveBlocks ();
+    if (reserve < kLogReserveBlocks + kExportBlocks) reason = "reserve too small for the log";
+    else if (reserve >= partition) reason = "size";
+    else if (partition - reserve < imageBlocks + 1024) reason = "overlaps the root image";
     else {
       uint64_t first = gStoreGeometry.last + 1 - kLogReserveBlocks;
       // One write window covers the export region and the log: [first - kExportBlocks, first + kLogReserveBlocks).
@@ -1363,6 +1506,22 @@ extern "C" int native_ufs_log_write (uint64_t rel, uint32_t blocks, const void *
     uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
     if (hostWrite4k (0, gLogRegionFirst + rel, chunk, src) != kIOReturnSuccess) return 0;
     src = static_cast<const uint8_t *> (src) + chunk * 4096ULL;
+    rel += chunk;
+    blocks -= chunk;
+  }
+  return 1;
+}
+
+// Read a block range back out of the log window. The writer (kits/sheng BootLog.c) only needs writes while it runs, but a
+// run that dies before a reader can be booted leaves its text in this window, and the next boot can replay it through the
+// console it does have. The range is checked against the window the same way the write path checks it.
+extern "C" int native_ufs_log_read (uint64_t rel, uint32_t blocks, void *dst)
+{
+  if (!gLogRegionBlocks || !dst || !blocks || rel >= gLogRegionBlocks || blocks > gLogRegionBlocks - rel) return 0;
+  while (blocks) {
+    uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
+    if (hostRead4k (0, gLogRegionFirst + rel, chunk, dst) != kIOReturnSuccess) return 0;
+    dst = static_cast<uint8_t *> (dst) + chunk * 4096ULL;
     rel += chunk;
     blocks -= chunk;
   }
@@ -1722,11 +1881,15 @@ static bool ufsHasAncestor (IORegistryEntry *entry, const IORegistryEntry *ances
 // IOBlockStorageDriver publishes a normal IOMedia and IOMediaBSDClient assigns
 // diskX after that. Override the final BSD name only after this media is
 // reachable from our exact whole-userdata block device.
-static void renameWholeUserdataThread (void *, wait_result_t)
+static void renameWholeUserdataThread (void *argument, wait_result_t)
 {
-  NativeUfsWholeUserdataBlock *device = gWholeUserdataDevice;
+  /* The starter takes this thread's reference before it spawns us and hands the pointer over as
+   * the argument: reading gWholeUserdataDevice here first and retaining afterwards left a window in
+   * which NativeUfs::stop() could clear the pointer, terminate, detach and release the object, so a
+   * retain could land on freed memory and the walk below would use a dangling window. The reference
+   * taken by the starter is the one released at the end of this function. */
+  auto *device = static_cast<NativeUfsWholeUserdataBlock *> (argument);
   if (!device) return;
-  device->retain ();
 
   bool observedAssignedName = false;
   for (unsigned tick = 0; tick < 300; ++tick) {
@@ -2169,9 +2332,26 @@ bool NativeUfs::startWholeUserdataRoot (IOService *provider)
     return false;
   }
 
+  /* The layout below is parsed at 4096-byte offsets - the GPT header at LBA 1, the entry array, the partition
+   * size - so the device's own logical block size has to be that unit. findRootLayout assigns 4096 because that
+   * is what it parses in, which makes its own check tautological; this is the comparison the storage limits used
+   * to record as owed, and it belongs here rather than in the parser because the parser is the host-testable part
+   * and reading the capacity needs the transport. */
+  UfsReadCapacity unit = {};
+  if (hostReadCapacity (0, &unit) != kIOReturnSuccess) {
+    rootDiagnosticFailure ("whole-userdata READ CAPACITY failed");
+    return false;
+  }
+  if (unit.blockBytes != alioth::whole_userdata_root::kMediaBlockBytes) {
+    rootDiagnosticFailure ("whole-userdata logical block size is not 4 KiB");
+    IOLog ("NativeUfs: whole-userdata refused: device block size %u, the layout parses at %u\n",
+           unit.blockBytes, alioth::whole_userdata_root::kMediaBlockBytes);
+    return false;
+  }
+
   native_ufs_root_step = 2;
   RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
-  if (!layout || !findRootLayout (layout, &why, kDbyRootPartition)) {
+  if (!layout || !findRootLayout (layout, &why)) {
     rootDiagnosticFailure (layout ? why : "whole-userdata layout allocation failed");
     IOLog ("NativeUfs: whole-userdata layout failed: %s\n", why);
     if (layout) IOFree (layout, sizeof (RootLayout));
@@ -2245,7 +2425,9 @@ bool NativeUfs::startWholeUserdataRoot (IOService *provider)
   gWholeUserdataDevice = device;
   gWholeUserdataRenameDone = false;
   thread_t renameThread = nullptr;
-  if (kernel_thread_start (renameWholeUserdataThread, nullptr, &renameThread) != KERN_SUCCESS) {
+  device->retain ();   // the rename thread-s reference, released at the end of its body
+  if (kernel_thread_start (renameWholeUserdataThread, device, &renameThread) != KERN_SUCCESS) {
+    device->release ();
     IOLog ("NativeUfs: whole-userdata BSD rename thread creation failed\n");
   } else {
     thread_deallocate (renameThread);
@@ -2475,8 +2657,8 @@ bool NativeUfs::start (IOService *provider)
   PE_parse_boot_argn ("native-ufs-root", &rootMode, sizeof (rootMode));
   bool hasWholeUserdataRoot =
     PE_parse_boot_argn ("native-ufs-whole-userdata-root", &wholeUserdataRoot, sizeof (wholeUserdataRoot));
-  if (hasWholeUserdataRoot && wholeUserdataRoot) {
-    IOLog ("NativeUfs: whole-userdata root is disabled for the dedicated DBY-W09 root partition\n");
+  if (hasWholeUserdataRoot && wholeUserdataRoot > 1) {
+    IOLog ("NativeUfs: native-ufs-whole-userdata-root must be 0 or 1 (got %u)\n", wholeUserdataRoot);
     return false;
   }
   // The HFS whole-userdata route and the SHNGROOT window route must never
@@ -2560,7 +2742,7 @@ bool NativeUfs::start (IOService *provider)
            after.stream[0].sid, after.stream[0].smr, after.stream[0].s2cr,
            after.stream[1].sid, after.stream[1].smr, after.stream[1].s2cr, after.gfsr);
     RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
-    if (!layout || !findRootLayout (layout, &why, kDbyRootPartition)) {
+    if (!layout || !findRootLayout (layout, &why)) {
       panic ("NATIVE_UFS root check: %s", why);
     }
     // Preserve the first block in gScratch and use the following scratch block
@@ -2634,7 +2816,7 @@ bool NativeUfs::start (IOService *provider)
       panic ("NATIVE_UFS root windows: bring-up failed: %s", why);
     }
     RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
-    if (!layout || !findRootLayout (layout, &why, kDbyRootPartition)) {
+    if (!layout || !findRootLayout (layout, &why)) {
       panic ("NATIVE_UFS root windows: %s", why);
     }
     uint32_t sig[4][2] = {};
@@ -2713,7 +2895,7 @@ bool NativeUfs::start (IOService *provider)
     return false;
   }
   RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
-  if (!layout || !findRootLayout (layout, &why, kDbyRootPartition)) {
+  if (!layout || !findRootLayout (layout, &why)) {
     IOLog ("NativeUfs: log-only root layout failed: %s\n", why);
     if (layout) IOFree (layout, sizeof (RootLayout));
     return false;
@@ -2747,7 +2929,7 @@ bool NativeUfs::startRoot (IOService *provider)
   }
   native_ufs_root_step = 2;
   RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
-  if (!layout || !findRootLayout (layout, &why, kDbyRootPartition)) {
+  if (!layout || !findRootLayout (layout, &why)) {
     rootDiagnosticFailure (layout ? why : "root layout allocation failed");
     IOLog ("NativeUfs: root layout failed: %s\n", why);
     if (layout) IOFree (layout, sizeof (RootLayout));
@@ -2756,7 +2938,7 @@ bool NativeUfs::startRoot (IOService *provider)
   native_ufs_root_step = 3;
   if (layout->manifestStatus != 0) {
     rootDiagnosticFailure ("root manifest rejected");
-    IOLog ("NativeUfs: no valid root manifest in UniXNU (status %u, magic %08x %08x)\n",
+    IOLog ("NativeUfs: no valid root manifest in userdata (status %u, magic %08x %08x)\n",
            layout->manifestStatus, layout->magic0, layout->magic1);
     IOFree (layout, sizeof (RootLayout));
     return false;
@@ -2836,10 +3018,31 @@ bool NativeUfs::startRoot (IOService *provider)
     gRootDiagnostic.result = static_cast<uint32_t> (rootPublishResult (result.phase));
     IOLog ("NativeUfs: root preparation failed phase=%u window=%u; nothing published\n",
            static_cast<unsigned> (result.phase), result.index);
+    // kprintf, not IOLog: the CDC console mirrors kprintf only, and this refusal decides whether the
+    // boot has a root device at all. The stage names the sub-check that refused (policy count,
+    // capacity match, allocation, vr_open), and the two capacity-matching inputs are printed next to
+    // it so one boot answers which side of the comparison is wrong.
+    {
+      kprintf ("NativeUfs: root fail phase=%u window=%u stage=%s policies=%llu windowBytes=%llu\n",
+               static_cast<unsigned> (result.phase), result.index,
+               gRootDiagnostic.stage ? gRootDiagnostic.stage : "-",
+               static_cast<unsigned long long> (verified_root_policy_count),
+               static_cast<unsigned long long> (gRootDiagnostic.windowBytes));
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+      for (uint64_t index = 0; index < verified_root_policy_count && index < 4; ++index) {
+        const uint8_t *manifest = verified_root_policies[index].manifest;
+        unsigned long long imageBytes = 0;
+        if (manifest) for (unsigned i = 0; i < 8; ++i) imageBytes |= static_cast<unsigned long long> (manifest[24 + i]) << (8 * i);
+        kprintf ("NativeUfs: policy[%llu] bytes=%llu manifestBytes=%llu\n",
+                 static_cast<unsigned long long> (index), imageBytes,
+                 static_cast<unsigned long long> (verified_root_policies[index].manifestBytes));
+      }
+#endif
+    }
     IOService::stop (provider);
     rootDiagnosticFailure (result.phase == UfsRootPhase::Schedule ? "root publisher thread creation failed" :
                           result.phase == UfsRootPhase::Identity ? "signed window identities rejected" :
-                          "root window preparation failed");
+                          gRootDiagnostic.stage ? gRootDiagnostic.stage : "root window preparation failed");
     return false;
   }
   return true;

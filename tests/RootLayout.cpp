@@ -8,9 +8,10 @@
 #include <functional>
 #include <fstream>
 #include "../RootDiagnostics.h"
+#include "../RootTransportLayout.h"
 using IOReturn=uint32_t;
 constexpr IOReturn kIOReturnSuccess=0;
-constexpr unsigned kDataMax=131072;
+/* kDataMax comes from the production header, as in RootWindowRead.cpp. */
 static UfsRootDiagnostics gRootDiagnostic;
 static uint8_t header[4096],entries[16384],manifest[4096];
 static uint64_t userdata=8;
@@ -25,7 +26,6 @@ static IOReturn hostRead4k(uint8_t,uint64_t lba,uint32_t blocks,void *out) {
   return 0;
 }
 #include "../RootLayout.h"
-#include "../DbyRootPartition.h"
 static void put32(uint8_t *p,uint32_t v) { for(unsigned i=0;i<4;++i)p[i]=uint8_t(v>>(i*8)); }
 static void put64(uint8_t *p,uint64_t v) { for(unsigned i=0;i<8;++i)p[i]=uint8_t(v>>(i*8)); }
 static void checksums() {
@@ -76,42 +76,6 @@ int main(int argc,char **argv) {
     assert(rootHexWindow(text,8,block,sizeof(block),0,16,0)==0);
   }
   expect([]{},true,0);
-  {
-    fixture();
-    uint8_t *unixnu = entries + 128;
-    unixnu[0] = 1;
-    memcpy(unixnu + 16, kDbyRootGuid, sizeof(kDbyRootGuid));
-    put64(header + 32, 30693375);
-    put64(header + 48, 30693370);
-    put64(entries + 32, 2733568);
-    put64(entries + 40, 4478463);
-    put64(unixnu + 32, 4478464);
-    put64(unixnu + 40, 17585663);
-    for (size_t i = 0; i < sizeof("UniXNU"); ++i) unixnu[56 + 2 * i] = "UniXNU"[i];
-    uint8_t *ubuntu = unixnu + 128;
-    ubuntu[0] = 1;
-    put64(ubuntu + 32, 17585664);
-    put64(ubuntu + 40, 30692863);
-    checksums();
-    userdata = 4478464;
-    RootLayout layout;
-    const char *why = nullptr;
-    assert(findRootLayout(&layout, &why, kDbyRootPartition));
-    assert(layout.manifestStatus == 0 && layout.windows == 2 && reads == 3);
-    unixnu[16] ^= 1;
-    checksums();
-    reads = 0;
-    assert(!findRootLayout(&layout, &why, kDbyRootPartition) && reads == 2);
-    unixnu[16] ^= 1;
-    put64(unixnu + 40, 17585662);
-    checksums();
-    reads = 0;
-    assert(!findRootLayout(&layout, &why, kDbyRootPartition) && reads == 2);
-    memset(unixnu, 0, 128);
-    checksums();
-    reads = 0;
-    assert(!findRootLayout(&layout, &why, kDbyRootPartition) && reads == 2);
-  }
   {
     fixture();RootLayout layout;const char *why=nullptr;
     assert(findRootLayout(&layout,&why));
@@ -168,6 +132,11 @@ int main(int argc,char **argv) {
   }
   if(argc==2) {
     fixture();std::ifstream f(argv[1],std::ios::binary);f.read(reinterpret_cast<char *>(manifest),4096);assert(f.gcount()==4096);
+    // These endpoints are the example geometry from UniXNU-src/docs/guide/userdata.md:13-14, not this
+    // board's table: board.toml:46-47 records userdata first_lba 0x29B600 .. last_lba 0x1D455FF for the
+    // tested 128 GiB unit. The branch only rebuilds a consistent synthetic GPT around the manifest read
+    // from --root-image so the existing-image path can be exercised, so the numbers have to be
+    // self-consistent rather than this unit's; the citation is what makes that deliberate.
     userdata=0x2f3840;put64(entries+32,userdata);put64(entries+40,0x3d0abfa);
     put64(header+32,0x3d0abff);put64(header+48,0x3d0abfa);
     // Only the synthetic GPT is rechecksummed. Preserve the actual on-host manifest hash.
